@@ -1,6 +1,6 @@
 # imgo
 
-> A pure-Go image toolkit: `imgc`, a terminal Sixel previewer, and `imgo`, a GPU-accelerated image viewer built on Ebitengine.
+> From terminal to desktop in one codebase: `imgc` shows images as Sixel in your terminal, `imgo` is a GPU-accelerated viewer.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8.svg?logo=go)](https://go.dev/)
