@@ -1,70 +1,66 @@
 #!/bin/sh
-# Build THIS platform's imgc + imgo into ./dist, then offer to move them into
-# ~/bn and (on Linux) register imgo.desktop as the default handler for image
-# AND pdf formats.
+# Build THIS platform's imgc + imgo straight into ~/bn, then (on Linux)
+# register imgo.desktop as the default handler for image AND pdf formats.
+# Also offers a project backup.
+#
+#   ./setup        Interactive menu: 1 build / 2 associate / 3 back up (Enter = 1)
+#   ./setup bd     Build directly into ~/bn
+#   ./setup as     Associate image + PDF formats directly (Linux)
+#   ./setup bk     Back up the project directly
 #
 # POSIX sh, so it runs on any Linux / macOS without zsh. Windows: use setup.cmd.
 set -e
 
+ROOT=$(cd "$(dirname "$0")" && pwd)
+cd "$ROOT"
+
 VERSION=$(date +%y.%m.%d)
+ARCHIVE="$HOME/us/config/cd_imgo.txz"
 
-dist="$(pwd)/dist"
-rm -rf "$dist"
-mkdir -p "$dist"
-
-host_os="$(go env GOOS)"
-host_arch="$(go env GOARCH)"
-ext=
-if [ "$host_os" = windows ]; then ext=.exe; fi
-
-echo "Building for $host_os/$host_arch into ./dist"
-echo "  imgc ..."
-CGO_ENABLED=0 GOOS="$host_os" GOARCH="$host_arch" \
-    go build -trimpath -ldflags="-s -w -X main.buildVersion=$VERSION" \
-    -o "$dist/imgc-${host_os}_${host_arch}${ext}" .
-echo "  imgo ..."
-if [ "$host_os" = windows ]; then
-    # Ebitengine uses purego on Windows, so it cross-builds without cgo.
-    CGO_ENABLED=0 GOOS=windows GOARCH="$host_arch" \
-        go build -trimpath -tags gui \
-        -ldflags="-s -w -X main.buildVersion=$VERSION -X main.appName=imgo -H=windowsgui" \
-        -o "$dist/imgo-${host_os}_${host_arch}${ext}" .
-else
-    # A Linux / macOS GUI needs cgo, so build natively on the host.
-    go build -trimpath -tags gui \
-        -ldflags="-s -w -X main.buildVersion=$VERSION -X main.appName=imgo" \
-        -o "$dist/imgo-${host_os}_${host_arch}${ext}" .
-fi
-echo
-
-# Move this platform's pair into ~/bn and drop dist (default: yes).
-printf 'Move this platform (%s/%s) imgc + imgo to ~/bn and delete dist/? [Y/n] ' \
-    "$host_os" "$host_arch"
-read -r ans
-case "$ans" in
-n|N)
-    echo "Kept $dist"
-    ;;
-*)
+build() {
     mkdir -p "$HOME/bn"
-    mv "$dist/imgc-${host_os}_${host_arch}${ext}" "$HOME/bn/imgc${ext}"
-    if [ -f "$dist/imgo-${host_os}_${host_arch}${ext}" ]; then
-        mv "$dist/imgo-${host_os}_${host_arch}${ext}" "$HOME/bn/imgo${ext}"
-    fi
-    rm -rf "$dist"
-    ls -lh "$HOME/bn/imgc${ext}" "$HOME/bn/imgo${ext}" 2>/dev/null || true
-    ;;
-esac
 
-# Desktop entry + default file associations (Linux only; default: no).
-if [ "$(uname -s)" = Linux ]; then
-    printf 'Associate image + PDF formats (desktop entry + default handler)? [y/N] '
-    read -r ans
-    case "$ans" in
-    y|Y)
-        apps="$HOME/.local/share/applications"
-        mkdir -p "$apps"
-        cat > "$apps/imgo.desktop" <<EOF
+    host_os=$(go env GOOS)
+    host_arch=$(go env GOARCH)
+    ext=
+    if [ "$host_os" = windows ]; then ext=.exe; fi
+
+    echo "Building for $host_os/$host_arch into ~/bn"
+    echo "  imgc ..."
+    CGO_ENABLED=0 GOOS="$host_os" GOARCH="$host_arch" \
+        go build -trimpath -ldflags="-s -w -X main.buildVersion=$VERSION" \
+        -o "$HOME/bn/imgc${ext}.new" .
+    echo "  imgo ..."
+    if [ "$host_os" = windows ]; then
+        # Ebitengine uses purego on Windows, so it cross-builds without cgo.
+        CGO_ENABLED=0 GOOS=windows GOARCH="$host_arch" \
+            go build -trimpath -tags gui \
+            -ldflags="-s -w -X main.buildVersion=$VERSION -X main.appName=imgo -H=windowsgui" \
+            -o "$HOME/bn/imgo${ext}.new" .
+    else
+        # A Linux / macOS GUI needs cgo, so build natively on the host.
+        go build -trimpath -tags gui \
+            -ldflags="-s -w -X main.buildVersion=$VERSION -X main.appName=imgo" \
+            -o "$HOME/bn/imgo${ext}.new" .
+    fi
+
+    # Rename beside the target: imgo is often running, and writing straight
+    # onto a live binary fails with "text file busy". rename(2) swaps the
+    # entry while the old process keeps its inode.
+    mv "$HOME/bn/imgc${ext}.new" "$HOME/bn/imgc${ext}"
+    mv "$HOME/bn/imgo${ext}.new" "$HOME/bn/imgo${ext}"
+    ls -lh "$HOME/bn/imgc${ext}" "$HOME/bn/imgo${ext}" 2>/dev/null || true
+}
+
+# Desktop entry + default file associations (Linux only).
+associate() {
+    if [ "$(uname -s)" != Linux ]; then
+        echo "Desktop entry: skipped (Linux only)"
+        return 0
+    fi
+    apps="$HOME/.local/share/applications"
+    mkdir -p "$apps"
+    cat > "$apps/imgo.desktop" <<EOF
 [Desktop Entry]
 Terminal=false
 Exec=imgo %F
@@ -76,19 +72,58 @@ Name=imgo
 GenericName=Image Viewer
 MimeType=image/png;image/jpeg;image/gif;image/webp;image/bmp;image/tiff;image/x-icon;image/svg+xml;image/avif;image/heic;image/heif;image/jxl;application/pdf;
 EOF
-        update-desktop-database "$apps" 2>/dev/null || true
-        # set imgo as the default handler for all image types and PDF
-        for m in image/png image/jpeg image/gif image/webp image/bmp image/tiff \
-                 image/x-icon image/svg+xml image/avif image/heic image/heif image/jxl \
-                 application/pdf; do
-            xdg-mime default imgo.desktop "$m"
-        done
-        echo "Installed: $apps/imgo.desktop (default handler set for all image + PDF types)"
-        ;;
-    *)
-        echo "Skipped format association"
-        ;;
-    esac
-else
-    echo "Desktop entry: skipped (Linux only)"
-fi
+    update-desktop-database "$apps" 2>/dev/null || true
+    # set imgo as the default handler for all image types and PDF
+    for m in image/png image/jpeg image/gif image/webp image/bmp image/tiff \
+             image/x-icon image/svg+xml image/avif image/heic image/heif image/jxl \
+             application/pdf; do
+        xdg-mime default imgo.desktop "$m"
+    done
+    echo "Installed: $apps/imgo.desktop (default handler set for all image + PDF types)"
+}
+
+# Same shape as homego/umission setup's backup: skip git and the local binary, notify on finish
+backup() {
+    mkdir -p "${ARCHIVE%/*}"
+    echo "Backing up $ROOT -> $ARCHIVE"
+    tar -czf "$ARCHIVE" \
+        --exclude=.git \
+        --exclude=imgo/imgo \
+        -C "$(dirname "$ROOT")" "$(basename "$ROOT")"
+    size=$(du -h "$ARCHIVE" | cut -f1)
+    echo "Backup written: $ARCHIVE ($size)"
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send "imgo" "Backup finished: $ARCHIVE ($size)" || true
+    fi
+}
+
+case "${1:-}" in
+  "") ;;                                  # no argument -> interactive menu below
+  -h|--help|help)
+    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0 ;;
+  bd) build; exit 0 ;;
+  as) associate; exit 0 ;;
+  bk) backup; exit 0 ;;
+  *)
+    echo "Unknown argument: $1 (bd=build, as=associate, bk=backup, or no arg for menu)" >&2
+    exit 1 ;;
+esac
+
+echo
+echo "What should imgo setup do?"
+echo "  1) [bd] Build imgc + imgo into ~/bn"
+echo "  2) [as] Associate image + PDF formats (desktop entry + default handler, Linux)"
+echo "  3) [bk] Back up the project to $ARCHIVE"
+printf 'Select [1-3, default 1]: '
+choice=""
+read -r choice || choice=""
+case "$choice" in
+""|1) build ;;
+2) associate ;;
+3) backup ;;
+*)
+    echo "Invalid input: $choice (use 1, 2 or 3)" >&2
+    exit 1
+    ;;
+esac
