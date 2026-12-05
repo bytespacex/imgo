@@ -3,17 +3,19 @@
 # register imgo.desktop as the default handler for image AND pdf formats.
 # Also offers a project backup.
 #
-#   ./setup        Interactive menu: type an abbreviation (bd / as / cl / bk / pn / pg); Enter exits
+#   ./setup        Interactive menu: type an abbreviation (bd / as / cl / bk / sn / sg / pn / pg); Enter exits
 #   ./setup bd     Build directly into ~/bn
 #   ./setup as     Associate image + PDF formats directly (Linux)
 #   ./setup cl     Clean in-project build output (keeps ~/bn binaries; needs confirmation)
 #   ./setup bk     Back up the project directly
-#   ./setup pn     Commit + push to nd remote (SSH remote only: loads key from passport)
-#   ./setup pg     Commit + push to gh remote (SSH remote only: loads key from passport)
-#                  (append words for the commit message; local-path remotes skip gpg)
+#   ./setup sn     Commit + push to nd remote (SSH remote only: loads key from passport)
+#   ./setup sg     Commit + push to gh remote (SSH remote only: loads key from passport)
+#   ./setup pn     Pull --rebase from nd remote (refuses uncommitted changes)
+#   ./setup pg     Pull --rebase from gh remote (refuses uncommitted changes)
+#                  (sn/sg append words = commit message; pn/pg extra arg = branch)
 #
 # POSIX sh, so it runs on any Linux / macOS without zsh. Windows: use setup.cmd.
-# Requirements: go, tar; pn/pg: git, gpg, ssh-agent
+# Requirements: go, tar; sn/sg/pn/pg: git, gpg, ssh-agent (flock optional)
 set -e
 
 ROOT=$(cd "$(dirname "$0")" && pwd)
@@ -161,70 +163,195 @@ clean() {
     fi
 }
 
-# ---------------------------------------------------------------- pn / pg
-# gp takes remote + passport key label, then commit + push. pn -> nd, pg -> gh.
-# Only loads the passport ssh key when the remote URL is SSH (user@host:path or
-# ssh://); local paths / file:// / http(s) push directly without touching gpg.
-# Upstream is (re)established via `git push -u` when it points elsewhere, so a
-# freshly cloned/re-named remote still works without a pre-existing remote branch.
+# ---------------------------------------------------------------- git sync
+# sn/sg = commit + push (send)；pn/pg = pull --rebase。n=netdisk(nd)，g=GitHub(gh)。
+# 只有 remote URL 是 SSH（user@host:path / ssh://）时才从 encrypted passport
+# 加载私钥；本机路径 / file:// / http(s) 直接执行，不碰 gpg。
+# netdisk 推送在 upstream 未指向 nd 时用 `git push -u` 建立跟踪；
+# GitHub 推送不改 upstream（避免抢走 netdisk 的 tracking）。
+# 四个命令共用 git 目录内的一把锁，统一先 cd 到 ROOT。
 
 # remote URL 是否走 SSH。本机路径 / file:// / http(s) 都返回 1。
 _is_ssh_remote() {
   case "$1" in
     ssh://*|git+ssh://*) return 0 ;;
     *://*|/*|./*|../*|~*) return 1 ;;
-    *:*) return 0 ;;   # scp-like: user@host:path
-    *) return 1 ;;
   esac
+  # scp-like: [user@]host:path。host 不能含 / 或 \，并排除 Windows 盘符（C:...）。
+  case "$1" in
+    *:*)
+      local host="${1%%:*}"
+      case "$host" in
+        ""|*/*|*\\*) return 1 ;;
+        [A-Za-z]) return 1 ;;
+      esac
+      return 0
+      ;;
+  esac
+  return 1
 }
 
-gp() {
-  local remote="$1" key="${2:-}" b url upstream
-  if [ "$#" -ge 2 ]; then shift 2; else shift; fi
+# remote 固定为 nd / gh；缺失时报错并提示 add 或 rename（避免误推）。
+_require_nd_remote() {
+  git remote get-url nd >/dev/null 2>&1 \
+    || die "netdisk remote 'nd' not found; add: git remote add nd <url>  or rename: git remote rename <old> nd"
+  printf 'nd'
+}
+
+_require_gh_remote() {
+  git remote get-url gh >/dev/null 2>&1 \
+    || die "GitHub remote 'gh' not found; add: git remote add gh git@github.com:<owner>/<repo>.git  or rename: git remote rename <old> gh"
+  printf 'gh'
+}
+
+# 串行化四个 git 同步命令：两个终端同时 add/commit/push 或 pull 会互相踩 index。
+# 有 flock 用 flock，没有（macOS 自带）则退化为带 pid 的 mkdir 锁。
+_acquire_git_lock() {
+  local gitdir lock oldpid
+  gitdir="$(git rev-parse --git-dir 2>/dev/null)" || die "not inside a git repository"
+  lock="$gitdir/setup-sync.lock"
+  if command -v flock >/dev/null 2>&1; then
+    exec 8>"$lock"
+    flock -n 8 || die "another ./setup sync command is running (lock: $lock)"
+    return 0
+  fi
+  if ! mkdir "$lock.d" 2>/dev/null; then
+    oldpid="$(cat "$lock.d/pid" 2>/dev/null || true)"
+    if [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null; then
+      die "another ./setup sync command is running (pid $oldpid, lock: $lock.d)"
+    fi
+    rm -rf "$lock.d" 2>/dev/null || true   # 清理崩溃残留
+    mkdir "$lock.d" 2>/dev/null || die "cannot acquire lock: $lock.d"
+  fi
+  printf '%s\n' "$$" >"$lock.d/pid"
+  GIT_SYNC_LOCK_DIR="$lock.d"
+  trap 'rm -rf "${GIT_SYNC_LOCK_DIR:-}"' EXIT
+}
+
+# 从 encrypted passport 载入指定 SSH key 到临时 ssh-agent；非 SSH remote 直接跳过。
+# 必须在子 shell 内调用（trap 在子 shell 退出时回收 agent）。
+_load_remote_key() {
+  local remote="$1" key="$2" url
+  url="$(git remote get-url "$remote" 2>/dev/null)" || return 1
+  if ! _is_ssh_remote "$url"; then
+    info "Non-SSH remote — skipping passport key"
+    return 0
+  fi
+  [ -n "$key" ] || { warn "remote $remote is SSH but no passport key name given"; return 1; }
+  [ -f "$PASSPORT" ] || { warn "passport not found: $PASSPORT (set PASSPORT)"; return 1; }
+  eval "$(ssh-agent -s)" >/dev/null
+  trap 'kill "${SSH_AGENT_PID:-}" >/dev/null 2>&1 || true' EXIT
+  gpg -qd "$PASSPORT" \
+    | sed -n "/^# \[${key}\]\$/,/^-----END OPENSSH PRIVATE KEY-----\$/p" \
+    | tail -n +2 \
+    | ssh-add - >/dev/null || { warn "failed to load $key ssh key"; return 1; }
+}
+
+# 公共实现：commit + push。$1=remote $2=key $3=track|notrack，其余=commit message。
+_send() {
+  local remote="$1" key="$2" track="${3:-track}" b url upstream
+  shift 3
   [ -n "$remote" ] || die "no git remote to push to"
+  cd "$ROOT" || die "cannot cd to $ROOT"
   url="$(git remote get-url "$remote" 2>/dev/null)" || die "unknown git remote: $remote"
   b="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)"
+  _acquire_git_lock
   info "Push target: $remote ($url)"
   (
-    if _is_ssh_remote "$url"; then
-      [ -n "$key" ] || { warn "remote $remote is SSH but no passport key name given"; exit 1; }
-      [ -f "$PASSPORT" ] || { warn "passport not found: $PASSPORT"; exit 1; }
-      eval "$(ssh-agent -s)" >/dev/null
-      trap 'kill "${SSH_AGENT_PID:-}" >/dev/null 2>&1 || true' EXIT
-      gpg -qd "$PASSPORT" \
-        | sed -n "/^# \[${key}\]\$/,/^-----END OPENSSH PRIVATE KEY-----\$/p" \
-        | tail -n +2 \
-        | ssh-add - >/dev/null || { warn "failed to load $key ssh key"; exit 1; }
-    else
-      info "Non-SSH remote — skipping passport key"
+    _load_remote_key "$remote" "$key" || exit 1
+    git add . || exit 1
+    # 有暂存改动才 commit；commit 失败（hook/签名等）必须中止，不能推旧 HEAD。
+    if ! git diff --cached --quiet; then
+      git commit -m "$(date '+%y-%m-%d_%H:%M:%S')${1:+ }$*" || exit 1
     fi
-    git add . && git commit -m "$(date '+%y-%m-%d_%H:%M:%S')${1:+ }$*" || true
     upstream="$(git config --get "branch.$b.remote" 2>/dev/null || true)"
     if [ "$upstream" = "$remote" ]; then
-      git push
-    else
+      # 显式走 upstream 语义，不依赖用户的 push.default 配置。
+      git -c push.default=upstream push
+    elif [ "$track" = "track" ]; then
       git push -u "$remote" "$b"
+    else
+      git push "$remote" "$b"
     fi
   ) || die "push to $remote failed"
   ok "Pushed to $remote"
 }
 
-pn() { gp nd ssh-netdisk "$@"; }
-pg() { gp gh ssh-github "$@"; }
+cmd_sn() {
+  # @ commit + push to nd remote (netdisk)
+  local remote
+  remote="$(_require_nd_remote)" || exit 1
+  _send "$remote" "${SN_KEY:-ssh-netdisk}" track "$@"
+}
+
+cmd_sg() {
+  # @ commit + push to gh remote (GitHub)
+  local remote
+  remote="$(_require_gh_remote)" || exit 1
+  _send "$remote" "${SG_KEY:-ssh-github}" notrack "$@"
+}
+
+# 公共实现：pull --rebase（只拉不推）。$1=remote $2=key $3=可选分支。
+# 工作区有未提交改动 / 正在 rebase 时直接拒绝，不做 autostash。
+_pull_rebase() {
+  local remote="$1" key="$2" branch="${3:-}" b url upstream gitdir
+  cd "$ROOT" || die "cannot cd to $ROOT"
+  url="$(git remote get-url "$remote" 2>/dev/null)" || die "unknown git remote: $remote"
+  b="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+  [ -n "$b" ] && [ "$b" != "HEAD" ] || die "detached HEAD; checkout a branch before pulling"
+  [ -n "$branch" ] || branch="$b"
+  _acquire_git_lock
+
+  gitdir="$(git rev-parse --git-dir)"
+  if [ -d "$gitdir/rebase-merge" ] || [ -d "$gitdir/rebase-apply" ]; then
+    die "a rebase is already in progress; finish it or 'git rebase --abort' first"
+  fi
+  if ! git diff-index --quiet HEAD -- 2>/dev/null; then
+    die "working tree has uncommitted changes; commit or stash before pulling"
+  fi
+
+  info "Rebase onto $remote/$branch ($url)"
+  (
+    _load_remote_key "$remote" "$key" || exit 1
+    upstream="$(git config --get "branch.$b.remote" 2>/dev/null || true)"
+    if [ "$upstream" = "$remote" ] && [ -z "${3:-}" ]; then
+      git pull --rebase
+    else
+      git pull --rebase "$remote" "$branch"
+    fi
+  ) || die "pull --rebase from $remote failed (resolve conflicts, then 'git rebase --continue')"
+  ok "Rebased onto $remote/$branch"
+}
+
+cmd_pn() {
+  # @ pull --rebase from nd remote (netdisk)
+  local remote
+  remote="$(_require_nd_remote)" || exit 1
+  _pull_rebase "$remote" "${PN_KEY:-ssh-netdisk}" "$@"
+}
+
+cmd_pg() {
+  # @ pull --rebase from gh remote (GitHub)
+  local remote
+  remote="$(_require_gh_remote)" || exit 1
+  _pull_rebase "$remote" "${PG_KEY:-ssh-github}" "$@"
+}
 
 case "${1:-}" in
   "") ;;                                  # no argument -> interactive menu below
   -h|--help|help)
-    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^[^#]/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
     exit 0 ;;
   bd) build; exit 0 ;;
   as) associate; exit 0 ;;
   cl) clean; exit 0 ;;
   bk) backup; exit 0 ;;
-  pn) shift; pn "$@"; exit 0 ;;
-  pg) shift; pg "$@"; exit 0 ;;
+  sn) shift; cmd_sn "$@"; exit 0 ;;
+  sg) shift; cmd_sg "$@"; exit 0 ;;
+  pn) shift; cmd_pn "$@"; exit 0 ;;
+  pg) shift; cmd_pg "$@"; exit 0 ;;
   *)
-    echo "Unknown argument: $1 (bd=build, as=associate, cl=clean, bk=backup, pn=push nd, pg=push gh, or no arg for menu)" >&2
+    echo "Unknown argument: $1 (bd=build, as=associate, cl=clean, bk=backup, sn/sg=push, pn/pg=pull, or no arg for menu)" >&2
     exit 1 ;;
 esac
 
@@ -234,9 +361,11 @@ echo "  [bd] Build imgc + imgo into ~/bn"
 echo "  [as] Associate image + PDF formats (desktop entry + default handler, Linux)"
 echo "  [cl] Clean in-project build output (keeps ~/bn binaries)"
 echo "  [bk] Back up the project to $ARCHIVE"
-echo "  [pn] Commit + push to nd remote"
-echo "  [pg] Commit + push to gh remote"
-printf 'Select [bd/as/cl/bk/pn/pg, Enter=exit]: '
+echo "  [sn] Commit + push to nd remote"
+echo "  [sg] Commit + push to gh remote"
+echo "  [pn] Pull --rebase from nd remote"
+echo "  [pg] Pull --rebase from gh remote"
+printf 'Select [bd/as/cl/bk/sn/sg/pn/pg, Enter=exit]: '
 choice=""
 read -r choice || choice=""
 case "$choice" in
@@ -245,10 +374,12 @@ bd)     build ;;
 as)     associate ;;
 cl)     clean ;;
 bk)     backup ;;
-pn)     pn ;;
-pg)     pg ;;
+sn)     cmd_sn ;;
+sg)     cmd_sg ;;
+pn)     cmd_pn ;;
+pg)     cmd_pg ;;
 *)
-    echo "Invalid input: $choice (use bd, as, cl, bk, pn or pg)" >&2
+    echo "Invalid input: $choice (use bd, as, cl, bk, sn, sg, pn or pg)" >&2
     exit 1
     ;;
 esac
