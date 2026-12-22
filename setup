@@ -3,7 +3,7 @@
 # register imgo.desktop as the default handler for image AND pdf formats.
 # Also offers a project backup.
 #
-#   ./setup        Interactive menu: type an abbreviation (bd / as / cl / bk / sn / sg / pn / pg); Enter exits
+#   ./setup        Interactive menu: type an abbreviation (bd / as / cl / bk / sn / sg / pn / pg / gr); Enter exits
 #   ./setup bd     Build directly into ~/bn
 #   ./setup as     Associate image + PDF formats directly (Linux)
 #   ./setup cl     Clean in-project build output (keeps ~/bn binaries; needs confirmation)
@@ -12,10 +12,11 @@
 #   ./setup sg     Commit + push to gh remote (SSH remote only: loads key from passport)
 #   ./setup pn     Pull --rebase from nd remote (refuses uncommitted changes)
 #   ./setup pg     Pull --rebase from gh remote (refuses uncommitted changes)
-#                  (sn/sg append words = commit message; pn/pg extra arg = branch)
+#   ./setup gr     Commit + push, then tag vYY.MM.DD and push the tag to gh (release)
+#                  (sn/sg/gr append words = commit message; pn/pg extra arg = branch)
 #
 # POSIX sh, so it runs on any Linux / macOS without zsh. Windows: use setup.cmd.
-# Requirements: go, tar; sn/sg/pn/pg: git, gpg, ssh-agent (flock optional)
+# Requirements: go, tar; sn/sg/pn/pg/gr: git, gpg, ssh-agent (flock optional)
 #   ./setup ov    项目总览（git 状态 / 文件数 / 代码行数）
 set -e
 
@@ -338,6 +339,23 @@ cmd_pg() {
   _pull_rebase "$remote" "${PG_KEY:-ssh-github}" "$@"
 }
 
+# gr = 先 commit + push 到 nd（同 sn 的语义），再强制打 vYY.MM.DD tag 推到 gh；
+# gh 上的 release workflow（.github/workflows/release.yml）由 v* tag 触发构建发布。
+cmd_gr() {
+  # @ commit + push, tag vYY.MM.DD, push tag to gh (triggers release)
+  local tag="v$VERSION" nd gh
+  nd="$(_require_nd_remote)" || exit 1
+  gh="$(_require_gh_remote)" || exit 1
+  _send "$nd" "${GR_ND_KEY:-ssh-netdisk}" track "$@"
+  info "Tag $tag -> $gh"
+  (
+    _load_remote_key "$gh" "${GR_GH_KEY:-ssh-github}" || exit 1
+    git tag -f "$tag" || exit 1
+    git push -f "$gh" "$tag" || exit 1
+  ) || die "push tag $tag to $gh failed"
+  ok "Tag $tag pushed; release workflow will build it"
+}
+
 # ---------------------------------------------------------------- overview
 # 项目总览（只读）：git 状态 + 文件数 + 代码行数，按目录 / 扩展名拆分。
 overview() {
@@ -420,8 +438,9 @@ case "${1:-}" in
   sg) shift; cmd_sg "$@"; exit 0 ;;
   pn) shift; cmd_pn "$@"; exit 0 ;;
   pg) shift; cmd_pg "$@"; exit 0 ;;
+  gr) shift; cmd_gr "$@"; exit 0 ;;
   *)
-    echo "Unknown argument: $1 (bd=build, as=associate, cl=clean, bk=backup, sn/sg=push, pn/pg=pull, or no arg for menu)" >&2
+    echo "Unknown argument: $1 (bd=build, as=associate, cl=clean, bk=backup, sn/sg=push, pn/pg=pull, gr=tag release, or no arg for menu)" >&2
     exit 1 ;;
 esac
 
@@ -435,8 +454,9 @@ echo "  [sn] Commit + push to nd remote"
 echo "  [sg] Commit + push to gh remote"
 echo "  [pn] Pull --rebase from nd remote"
 echo "  [pg] Pull --rebase from gh remote"
+echo "  [gr] Commit + push, tag v$VERSION, push tag to gh (release)"
 printf '  [ov] Project overview (git state, files, lines of code)\n'
-printf 'Select [ov/bd/as/cl/bk/sn/sg/pn/pg, Enter=exit]: '
+printf 'Select [ov/bd/as/cl/bk/sn/sg/pn/pg/gr, Enter=exit]: '
 choice=""
 read -r choice || choice=""
 case "$choice" in
@@ -450,8 +470,9 @@ sn)     cmd_sn ;;
 sg)     cmd_sg ;;
 pn)     cmd_pn ;;
 pg)     cmd_pg ;;
+gr)     cmd_gr ;;
 *)
-    echo "Invalid input: $choice (use ov, bd, as, cl, bk, sn, sg, pn or pg)" >&2
+    echo "Invalid input: $choice (use ov, bd, as, cl, bk, sn, sg, pn, pg or gr)" >&2
     exit 1
     ;;
 esac
